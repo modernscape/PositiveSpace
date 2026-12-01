@@ -3,6 +3,7 @@ import SwiftData
 import PhotosUI
 import GoogleMobileAds
 import AppTrackingTransparency
+import StoreKit
 
 // MARK: - SwiftData モデル定義（安全なマイグレーション対応版）
 
@@ -59,7 +60,7 @@ struct ContentView: View {
     
     @Query(
         filter: #Predicate<ElementItem> { $0.isPositive == false },
-        sort: [SortDescriptor(\ElementItem.count, order: .reverse)]
+        sort: [SortDescriptor(\ElementItem.count, order: .forward)]
     )
     private var negativeItems: [ElementItem]
     
@@ -72,6 +73,12 @@ struct ContentView: View {
     @AppStorage("positivePoints") private var positivePoints: Int = 0
     @AppStorage("hasSeenTutorial") private var hasSeenTutorial = false
     let maxPoints: Int = 200
+    
+    // レビュー催促用 @AppStorage
+    @AppStorage("plusMinusTapCountForReview") private var plusMinusTapCountForReview = 0
+    @AppStorage("hasRequestedInitialReview") private var hasRequestedInitialReview = false
+    @AppStorage("lastReviewRequestTapCount") private var lastReviewRequestTapCount = 0
+    @AppStorage("lastReviewRequestDate") private var lastReviewRequestDateTimestamp: Double = 0
     
     // 選択中のIDセット
     @State private var selectedPositiveIDs: Set<PersistentIdentifier> = []
@@ -101,9 +108,17 @@ struct ContentView: View {
     
     // アニメーション用
     @State private var flyingItems: [FlyingItem] = []
+    @State private var glowingItemIDs: Set<PersistentIdentifier> = []
+    @State private var poppingItemIDs: Set<PersistentIdentifier> = []
     
     // チュートリアル表示フラグ
     @State private var showingTutorialOverlay = false
+    @State private var showingSettingsSheet = false
+    @State private var showingResetCountsAlert = false
+    
+    // 長押し状態
+    @GestureState private var isPositivePressing = false
+    @GestureState private var isNegativePressing = false
     
     var negativePoints: Int {
         max(0, maxPoints - positivePoints)
@@ -134,28 +149,75 @@ struct ContentView: View {
         return cachedPreviewImageData
     }
     
-    @State private var showingResetCountsAlert = false
-    
-    
-    
     private func resetAllCounts() {
         withAnimation {
-            // 1. ポジカウントを0に
             positivePoints = 0
-            
-            // 2. Positive・Negative 各項目のカウントを0に
             for item in positiveItems {
                 item.count = 0
             }
             for item in negativeItems {
                 item.count = 0
             }
-            
-            // 選択状態やプレビューもクリアしたい場合はあわせてリセット
             selectedPositiveIDs.removeAll()
             selectedNegativeIDs.removeAll()
             selectedOrderIDs.removeAll()
             cachedPreviewImageData = nil
+        }
+    }
+    
+    private func recordActionAndRequestReviewIfNeeded() {
+        plusMinusTapCountForReview += 1
+        let reviewIntervalTaps = 15
+        let minDaysBetweenRequests: Double = 30
+        let now = Date().timeIntervalSince1970
+        let daysSinceLast = (now - lastReviewRequestDateTimestamp) / 86400
+        
+        let shouldRequest: Bool
+        if !hasRequestedInitialReview {
+            shouldRequest = (plusMinusTapCountForReview == 3)
+        } else {
+            shouldRequest = (plusMinusTapCountForReview - lastReviewRequestTapCount >= reviewIntervalTaps)
+            && (lastReviewRequestDateTimestamp == 0 || daysSinceLast >= minDaysBetweenRequests)
+        }
+        
+        if shouldRequest {
+            hasRequestedInitialReview = true
+            lastReviewRequestTapCount = plusMinusTapCountForReview
+            lastReviewRequestDateTimestamp = now
+            requestAppStoreReview()
+        }
+    }
+    
+    private func requestAppStoreReview() {
+        guard let windowScene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            return
+        }
+        SKStoreReviewController.requestReview(in: windowScene)
+    }
+    
+    private func triggerGlow(for itemIDs: [PersistentIdentifier]) {
+        guard !itemIDs.isEmpty else { return }
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            withAnimation(.easeIn(duration: 0.12)) {
+                glowingItemIDs.formUnion(itemIDs)
+            }
+            
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    glowingItemIDs.subtract(itemIDs)
+                }
+            }
+        }
+    }
+    
+    private func triggerCountPop(for itemIDs: [PersistentIdentifier]) {
+        guard !itemIDs.isEmpty else { return }
+        poppingItemIDs.formUnion(itemIDs)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            poppingItemIDs.subtract(itemIDs)
         }
     }
     
@@ -168,11 +230,11 @@ struct ContentView: View {
                 
                 ZStack {
                     VStack(spacing: 0) {
-                        // 1. 目標・期限ヘッダー（右上にチュートリアルボタンと設定ボタンを並べて配置）
+                        // 1. 目標・期限ヘッダー
                         ZStack(alignment: .trailing) {
                             targetHeaderView
                                 .frame(maxWidth: .infinity)
-
+                            
                             HStack(spacing: 10) {
                                 Button(action: {
                                     withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
@@ -185,7 +247,7 @@ struct ContentView: View {
                                 }
                                 
                                 Button(action: {
-                                    showingResetCountsAlert = true
+                                    showingSettingsSheet = true
                                 }) {
                                     Image(systemName: "gearshape.fill")
                                         .font(.system(size: 22))
@@ -205,11 +267,16 @@ struct ContentView: View {
                         ScrollView {
                             LazyVGrid(columns: columns, spacing: 6) {
                                 ForEach(positiveItems) { item in
-                                    itemCell(item: item, isPositiveStyle: true, isSelected: selectedPositiveIDs.contains(item.persistentModelID)) {
+                                    itemCell(
+                                        item: item,
+                                        isPositiveStyle: true,
+                                        isSelected: selectedPositiveIDs.contains(item.persistentModelID),
+                                        isGlowing: glowingItemIDs.contains(item.persistentModelID),
+                                        shouldAnimateCount: poppingItemIDs.contains(item.persistentModelID)
+                                    ) {
                                         togglePositiveSelection(id: item.persistentModelID)
                                     } onLongPress: {
                                         editingItem = item
-//                                        inputTitle = item.title
                                     }
                                 }
                                 
@@ -243,11 +310,16 @@ struct ContentView: View {
                         ScrollView {
                             LazyVGrid(columns: columns, spacing: 6) {
                                 ForEach(negativeItems) { item in
-                                    itemCell(item: item, isPositiveStyle: false, isSelected: selectedNegativeIDs.contains(item.persistentModelID)) {
+                                    itemCell(
+                                        item: item,
+                                        isPositiveStyle: false,
+                                        isSelected: selectedNegativeIDs.contains(item.persistentModelID),
+                                        isGlowing: glowingItemIDs.contains(item.persistentModelID),
+                                        shouldAnimateCount: poppingItemIDs.contains(item.persistentModelID)
+                                    ) {
                                         toggleNegativeSelection(id: item.persistentModelID)
                                     } onLongPress: {
                                         editingItem = item
-//                                        inputTitle = item.title
                                     }
                                 }
                                 
@@ -262,7 +334,7 @@ struct ContentView: View {
                             }
                             .padding(.horizontal)
                             .padding(.top, 4)
-                            .padding(.bottom, 6) // スクロール最下部まで行った時の最低限の余白
+                            .padding(.bottom, 6)
                         }
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -275,22 +347,12 @@ struct ContentView: View {
                         }
                         .withAdMobBanner()
                         
-                        // ★ .withAdMobBanner() を消して、代わりにここへ直接配置する
-
-//                        AdMobBannerView(width: max(0, fullWidth - 32))
-//                            .frame(width: max(0, fullWidth - 32), height: 50)
-////                            .frame(minWidth: 0, maxWidth: .infinity)
-//                            .frame(height: 50)
-////                            .fixedSize(horizontal: false, vertical: true) // ★ 縦方向が押し潰されるのを防ぐ
-//                            .clipped() // 万が一のはみ出しを防止
-                        
                         // 6. Negative フッター
                         negativeFooterView(titleWidth: halfWidth)
                             .padding(.horizontal)
                             .padding(.bottom, 8)
                     }
-                    .frame(width: fullWidth) // ★ 親のGeometryReaderの幅に完全固定する
-    
+                    .frame(width: fullWidth)
                     
                     // ── 選択された項目の画像を画面左上に表示 ──
                     VStack {
@@ -307,7 +369,7 @@ struct ContentView: View {
                             Spacer()
                         }
                         .padding(.leading, 30)
-                        .padding(.top, 8) // ★ グレーのマイナスボタンに被らないよう上寄りに調整
+                        .padding(.top, 8)
                         Spacer()
                     }
                     .animation(.spring(response: 0.3, dampingFraction: 0.7), value: activePreviewImageData != nil)
@@ -318,7 +380,7 @@ struct ContentView: View {
                         flyingItems: flyingItems,
                         containerSize: CGSize(width: fullWidth, height: fullHeight)
                     )
-                } // ZStack
+                }
                 .onAppear {
                     requestTrackingAndInitializeAds()
                 }
@@ -354,11 +416,9 @@ struct ContentView: View {
                     hasSeenTutorial = true
                 }
             }
-            // 古いアラートの代わりに、ElementManagementView と同じ詳細・編集画面をシート表示する
             .sheet(item: $editingItem) { item in
                 ElementDetailEditView(item: item)
             }
-
             .alert("目標を編集", isPresented: $showingEditGoal) {
                 TextField("目標", text: $newGoalText)
                 Button("保存") {
@@ -401,12 +461,11 @@ struct ContentView: View {
                     DatePicker("期限", selection: $selectedDate, in: Date()..., displayedComponents: .date)
                         .datePickerStyle(.wheel)
                         .labelsHidden()
-                        .environment(\.locale, Locale(identifier: "ja_JP")) // ★ ここを追加して日本語に固定する
+                        .environment(\.locale, Locale(identifier: "ja_JP"))
                     
                     Button("決定") {
                         let formatter = DateFormatter()
                         formatter.dateFormat = "yyyy/MM/dd"
-                        // ★ 実機の地域設定に依存しないよう、明示的にロケールとカレンダーを設定する
                         formatter.locale = Locale(identifier: "ja_JP")
                         formatter.calendar = Calendar(identifier: .gregorian)
                         
@@ -424,7 +483,13 @@ struct ContentView: View {
             .sheet(isPresented: $showingNegativeListModal) {
                 ElementManagementView(isPositive: false)
             }
-            
+            .sheet(isPresented: $showingSettingsSheet) {
+                SettingsView(
+                    onRequestReset: {
+                        showingResetCountsAlert = true
+                    }
+                )
+            }
         }
     }
     
@@ -485,40 +550,6 @@ struct ContentView: View {
     }
     
     // MARK: - 各パーツ
-    
-//    private var targetHeaderView: some View {
-//        VStack(alignment: .center, spacing: 2) {
-//            Button(action: {
-//                newGoalText = targetGoal
-//                showingEditGoal = true
-//            }) {
-//                Text("目標 : \(targetGoal)")
-//                    .font(.system(size: 32, weight: .bold))
-//                    .foregroundColor(.primary)
-//            }
-//            
-//            Button(action: {
-//                let formatter = DateFormatter()
-//                formatter.dateFormat = "yyyy/MM/dd"
-//                selectedDate = formatter.date(from: targetDateString) ?? Date()
-//                showingEditDate = true
-//            }) {
-//                HStack(spacing: 12) {
-//                    Text("期限 : \(targetDateString)")
-//                        .font(.subheadline)
-//                        .bold()
-//                        .foregroundColor(.primary)
-//                    Text("(残り: \(remainingDateText))")
-//                        .font(.subheadline)
-//                        .bold()
-//                        .foregroundColor(.secondary)
-//                }
-//            }
-//        }
-//        .frame(maxWidth: .infinity)
-//    }
-    
-    
     private var targetHeaderView: some View {
         VStack(alignment: .center, spacing: 2) {
             Button(action: {
@@ -551,9 +582,9 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 68) // 右上2つのボタンと重ならないよう余白を確保
+        .padding(.horizontal, 68)
     }
-    // 残り日数を「◯年◯月◯日」形式にし、0の項目は省略する
+    
     private var remainingDateText: String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy/MM/dd"
@@ -568,16 +599,9 @@ struct ContentView: View {
         let days = max(0, components.day ?? 0)
         
         var parts: [String] = []
-        if years > 0 {
-            parts.append("\(years)年")
-        }
-        if months > 0 {
-            parts.append("\(months)ヶ月")
-        }
-        // 日数が 0 でも、年・月・日すべてが 0 の場合は「0日」と表示させるため parts.isEmpty を考慮
-        if days > 0 || parts.isEmpty {
-            parts.append("\(days)日")
-        }
+        if years > 0 { parts.append("\(years)年") }
+        if months > 0 { parts.append("\(months)ヶ月") }
+        if days > 0 || parts.isEmpty { parts.append("\(days)日") }
         
         return parts.joined()
     }
@@ -604,7 +628,6 @@ struct ContentView: View {
                 .opacity(selectedPositiveIDs.isEmpty ? 0.3 : 1.0)
             }
             
-            // 全体が確実にボタンとして反応するPositiveタイトルボタン
             Button(action: { showingPositiveListModal = true }) {
                 Text("Positive")
                     .foregroundColor(Color("PositiveColor"))
@@ -633,13 +656,6 @@ struct ContentView: View {
             Button("キャンセル", role: .cancel) { inputTitle = "" }
         }
     }
-    
-    // 1. 長押し状態を追跡する変数
-    @GestureState private var isPositivePressing = false
-    @GestureState private var isNegativePressing = false
-    
-//    @State private var showingClearPositiveAlert = false
-//    @State private var showingClearNegativeAlert = false
     
     private var gaugeSectionView: some View {
         VStack(spacing: 4) {
@@ -679,7 +695,6 @@ struct ContentView: View {
                         }
                     }
                     .frame(width: max(0, positiveWidth - 2), height: 72)
-                    // ★ 長押し中にやや薄くする
                     .opacity(isPositivePressing ? 0.7 : 1.0)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.5)
@@ -704,7 +719,6 @@ struct ContentView: View {
                         }
                     }
                     .frame(width: max(0, negativeWidth - 2), height: 72)
-                    // ★ 長押し中にやや薄くする
                     .opacity(isNegativePressing ? 0.7 : 1.0)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.5)
@@ -712,7 +726,6 @@ struct ContentView: View {
                                 state = currentState
                             }
                             .onEnded { _ in
-                                // 修正: ネガティブ側のアラート変数に修正
                                 showingClearNegativeAlert = true
                             }
                     )
@@ -744,7 +757,6 @@ struct ContentView: View {
                 .opacity(selectedNegativeIDs.isEmpty ? 0.3 : 1.0)
             }
             
-            // 全体が確実にボタンとして反応するNegativeタイトルボタン
             Button(action: { showingNegativeListModal = true }) {
                 Text("Negative")
                     .foregroundColor(Color("NegativeColor"))
@@ -776,23 +788,17 @@ struct ContentView: View {
     
     // 共通項目セル
     @ViewBuilder
-    private func itemCell(item: ElementItem, isPositiveStyle: Bool, isSelected: Bool, onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) -> some View {
+    private func itemCell(
+        item: ElementItem,
+        isPositiveStyle: Bool,
+        isSelected: Bool,
+        isGlowing: Bool,
+        shouldAnimateCount: Bool,
+        onTap: @escaping () -> Void,
+        onLongPress: @escaping () -> Void
+    ) -> some View {
         Button(action: onTap) {
             ZStack(alignment: .bottomTrailing) {
-//                if item.imageData != nil {
-//                    VStack {
-//                        Spacer()
-//                        HStack {
-//                            Image(systemName: "photo.circle.fill")
-//                                .font(.system(size: 10))
-//                                .foregroundColor(.gray.opacity(0.6))
-//                                .padding(3)
-//                            Spacer()
-//                        }
-//                    }
-//                }
-                
-                // 画像データが存在し、正しくUIImageに変換できる場合のみサムネイルを表示
                 if let data = item.imageData, let uiImage = UIImage(data: data) {
                     VStack {
                         Spacer()
@@ -800,19 +806,19 @@ struct ContentView: View {
                             Image(uiImage: uiImage)
                                 .resizable()
                                 .scaledToFill()
-                                .frame(width: isPositiveStyle ? 16 : 12, height: isPositiveStyle ? 16 : 12) // 小さなサムネイルのサイズ
-                                .clipShape(Circle())          // 丸くクリップ
-                                .grayscale(isPositiveStyle ? 0.0 : 0.9) // ★ Negative（isPositiveがfalse）の時だけモノクロ(1.0)にする
-                                .padding(4)                   // セルの端からの余白
+                                .frame(width: isPositiveStyle ? 16 : 12, height: isPositiveStyle ? 16 : 12)
+                                .clipShape(Circle())
+                                .grayscale(isPositiveStyle ? 0.0 : 0.9)
+                                .padding(4)
                                 .opacity(0.7)
                             Spacer()
                         }
                     }
                 }
-//
+                
                 Text(item.title)
                     .font(.system(size: 16, weight: .bold))
-                    .shadow(color: .white, radius: 1.5) // ★ 白いシャドウを追加して輪郭を際立たせる
+                    .shadow(color: .white, radius: 1.5)
                     .lineLimit(1...2)
                     .multilineTextAlignment(.center)
                     .minimumScaleFactor(0.6)
@@ -820,14 +826,18 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     .padding(.horizontal, 4)
                 
-                if item.count > 0 {
-                    Text("\(item.count)")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(isPositiveStyle ? Color("PositiveColor").opacity(0.8) : Color("NegativeColor").opacity(0.8))
-                        .padding(3)
+                if item.count != 0 {
+                    PoppingCountText(
+                        count: item.count,
+                        color: isPositiveStyle
+                        ? Color("PositiveColor").opacity(0.85)
+                        : Color("NegativeColor").opacity(0.85),
+                        shouldAnimate: shouldAnimateCount
+                    )
                 }
             }
             .frame(height: 42)
+            .sparkleGlow(isGlowing: isGlowing, cornerRadius: 8)
         }
         .buttonStyle(OriginalStyleHighlightableButtonStyle(isSelected: isSelected, isPositiveStyle: isPositiveStyle))
         .simultaneousGesture(
@@ -838,8 +848,11 @@ struct ContentView: View {
         )
     }
     
+    // Positive 増（エフェクトあり）
     private func applyPositiveIncreaseAction() {
         let targets = positiveItems.filter { selectedPositiveIDs.contains($0.persistentModelID) }
+        guard !targets.isEmpty else { return }
+        
         let titlesToFly = targets.map { $0.title }
         let targetIDs = targets.map { $0.persistentModelID }
         
@@ -853,24 +866,34 @@ struct ContentView: View {
         triggerSequentialFlyingAnimation(titles: titlesToFly, isPositive: true)
         
         DispatchQueue.main.asyncAfter(deadline: .now() + totalDuration) {
+            var increasedIDs: [PersistentIdentifier] = []
+            poppingItemIDs.formUnion(targetIDs) // ★ count変更前にtrueにする
+            
             withAnimation {
                 for id in targetIDs {
                     if let item = positiveItems.first(where: { $0.persistentModelID == id }) {
                         if positivePoints < maxPoints { positivePoints += 1 }
                         item.count += 1
+                        increasedIDs.append(item.persistentModelID)
                         modelContext.insert(HistoryItem(title: item.title, isPositive: true))
                     }
                 }
             }
+            
+            triggerCountPop(for: increasedIDs)
+            triggerGlow(for: increasedIDs)
         }
     }
     
+    // Positive 減（グレーボタン：エフェクトなし）
     private func applyPositiveDecreaseAction() {
         withAnimation {
             for id in selectedPositiveIDs {
                 if let item = positiveItems.first(where: { $0.persistentModelID == id }) {
                     if positivePoints > 0 { positivePoints -= 1 }
-                    if item.count > 0 { item.count -= 1 }
+                    if item.count > 0 {
+                        item.count -= 1
+                    }
                 }
             }
             selectedPositiveIDs.removeAll()
@@ -879,8 +902,48 @@ struct ContentView: View {
         }
     }
     
+    // Negative 減（マイナスも許可・エフェクトあり）
     private func applyNegativeDecreaseAction() {
         let targets = negativeItems.filter { selectedNegativeIDs.contains($0.persistentModelID) }
+        guard !targets.isEmpty else { return }
+        
+        let titlesToFly = targets.map { $0.title }
+        let targetIDs = targets.map { $0.persistentModelID }
+        
+        withAnimation {
+            selectedNegativeIDs.removeAll()
+            selectedOrderIDs.removeAll()
+            cachedPreviewImageData = nil
+        }
+        
+        let totalDuration = Double(max(0, titlesToFly.count - 1)) * 0.12 + 0.45
+        triggerSequentialFlyingAnimation(titles: titlesToFly, isPositive: false)
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + totalDuration) {
+            var decreasedIDs: [PersistentIdentifier] = []
+            poppingItemIDs.formUnion(targetIDs) // ★ count変更前にtrueにする
+            
+            withAnimation {
+                for id in targetIDs {
+                    if let item = negativeItems.first(where: { $0.persistentModelID == id }) {
+                        if positivePoints < maxPoints { positivePoints += 1 }
+                        item.count -= 1
+                        decreasedIDs.append(item.persistentModelID)
+                        modelContext.insert(HistoryItem(title: item.title, isPositive: false))
+                    }
+                }
+            }
+            
+            triggerCountPop(for: decreasedIDs)
+            triggerGlow(for: decreasedIDs)
+        }
+    }
+    
+    // Negative 増（グレーボタン：エフェクトなし）
+    private func applyNegativeIncreaseAction() {
+        let targets = negativeItems.filter { selectedNegativeIDs.contains($0.persistentModelID) }
+        guard !targets.isEmpty else { return }
+        
         let titlesToFly = targets.map { $0.title }
         let targetIDs = targets.map { $0.persistentModelID }
         
@@ -897,26 +960,14 @@ struct ContentView: View {
             withAnimation {
                 for id in targetIDs {
                     if let item = negativeItems.first(where: { $0.persistentModelID == id }) {
-                        if positivePoints < maxPoints { positivePoints += 1 }
+                        if positivePoints > 0 {
+                            positivePoints -= 1
+                        }
                         item.count += 1
                         modelContext.insert(HistoryItem(title: item.title, isPositive: false))
                     }
                 }
             }
-        }
-    }
-    
-    private func applyNegativeIncreaseAction() {
-        withAnimation {
-            for id in selectedNegativeIDs {
-                if let item = negativeItems.first(where: { $0.persistentModelID == id }) {
-                    if positivePoints > 0 { positivePoints -= 1 }
-                    if item.count > 0 { item.count -= 1 }
-                }
-            }
-            selectedNegativeIDs.removeAll()
-            selectedOrderIDs.removeAll()
-            if selectedPositiveIDs.isEmpty { cachedPreviewImageData = nil }
         }
     }
     
@@ -954,28 +1005,8 @@ struct ContentView: View {
         }
     }
     
-    private func setupInitialDataIfNeeded_old() {
-        if positiveItems.isEmpty {
-//            let defaults = ["良質な睡眠", "高いスキル", "集中", "余白、スペース", "筋トレ", "メリハリ", "主体的", "投資", "リラックス", "柔らかさ", "スピード", "地の利", "ストレッチゾーン", "レバレッジ", "利他", "継続", "ミニマル", "人脈", "ワクワク", "仕組み", "不労", "汎用性", "問題解決", "時間","仮説思考"]
-            let defaults = ["良質な睡眠", "集中", "余白、スペース", "筋トレ", "メリハリ", "主体的", "スピード", "レバレッジ", "継続", "ワクワク", "仕組み"]
-            
-            for title in defaults {
-                modelContext.insert(ElementItem(title: title, isPositive: true))
-            }
-        }
-        if negativeItems.isEmpty {
-//            let defaults = ["ノイズ", "短い睡眠", "反応的", "硬い", "時間がかかる", "コンフォートゾーン", "プロクラスティネーション", "モノが多い", "散漫", "利己", "頭でっかち", "退屈", "混雑"]
-            let defaults = ["ノイズ", "短い睡眠", "反応的", "時間がかかる", "コンフォートゾーン", "プロクラスティネーション", "モノが多い", "利己", "頭でっかち", "退屈", "混雑"]
-            
-            for title in defaults {
-                modelContext.insert(ElementItem(title: title, isPositive: false))
-            }
-        }
-    }
-    
     private func setupInitialDataIfNeeded() {
         if positiveItems.isEmpty {
-            // Positive項目の「タイトル」と、アセットの「画像名」をペアで定義
             let defaultPositiveItems: [(title: String, imageName: String)] = [
                 ("良質な睡眠", ""),
                 ("高いスキル", ""),
@@ -990,39 +1021,22 @@ struct ContentView: View {
                 ("ワクワク", "p_07"),
                 ("仕組み", ""),
                 ("かっこいい", "p_08"),
-                // 必要に応じて他の項目と画像名を設定してください
-                // (※画像名が未設定のものはデフォルト画像なしにする、などの分岐も可能です)
             ]
             
             for itemData in defaultPositiveItems {
                 var imageData: Data? = nil
-                
-                // imageNameが空文字でなければ、画像を取得してDataに変換
-                if !itemData.imageName.isEmpty {
-                    if let uiImage = UIImage(named: itemData.imageName) {
-                        imageData = uiImage.jpegData(compressionQuality: 0.8)
-                    }
+                if !itemData.imageName.isEmpty, let uiImage = UIImage(named: itemData.imageName) {
+                    imageData = uiImage.jpegData(compressionQuality: 0.8)
                 }
-                
                 modelContext.insert(ElementItem(
                     title: itemData.title,
                     isPositive: true,
-                    imageData: imageData // ★ 空文字なら nil が入る
+                    imageData: imageData
                 ))
             }
-            
-            // 上記リストに含まれなかった残りのデフォルト項目を一括追加したい場合のフォールバック
-//            let remainingDefaults = ["筋トレ", "メリハリ", "主体的", "投資", "リラックス", "柔らかさ", "スピード", "地の利", "ストレッチゾーン", "レバレッジ", "利他", "継続", "ミニマル", "人脈", "ワクワク", "仕組み", "不労", "汎用性", "問題解決", "時間(リソース)"]
-//            for title in remainingDefaults {
-//                // まだ登録していないタイトルだけ追加
-//                if !defaultPositiveItems.contains(where: { $0.title == title }) {
-//                    modelContext.insert(ElementItem(title: title, isPositive: true))
-//                }
-//            }
         }
         
         if negativeItems.isEmpty {
-            // Negative側も同様にペアで定義できます
             let defaultNegativeItems: [(title: String, imageName: String)] = [
                 ("ノイズ", "n_01"),
                 ("短い睡眠", "n_02"),
@@ -1037,54 +1051,19 @@ struct ContentView: View {
                 ("利己", "n_11"),
             ]
             
-//            for itemData in defaultNegativeItems {
-//                let uiImage = UIImage(named: itemData.imageName)
-//                let imageData = uiImage?.jpegData(compressionQuality: 0.8)
-//                
-//                modelContext.insert(ElementItem(
-//                    title: itemData.title,
-//                    isPositive: false,
-//                    imageData: imageData
-//                ))
-//            }
-//            
             for itemData in defaultNegativeItems {
                 var imageData: Data? = nil
-                
-                // imageNameが空文字でなければ、画像を取得してDataに変換
-                if !itemData.imageName.isEmpty {
-                    if let uiImage = UIImage(named: itemData.imageName) {
-                        imageData = uiImage.jpegData(compressionQuality: 0.8)
-                    }
+                if !itemData.imageName.isEmpty, let uiImage = UIImage(named: itemData.imageName) {
+                    imageData = uiImage.jpegData(compressionQuality: 0.8)
                 }
-                
                 modelContext.insert(ElementItem(
                     title: itemData.title,
                     isPositive: false,
-                    imageData: imageData // ★ 空文字なら nil が入る
+                    imageData: imageData
                 ))
             }
-            
-//            let remainingNegativeDefaults = ["ノイズ", "短い睡眠", "反応的", "時間がかかる", "コンフォートゾーン", "プロクラスティネーション", "モノが多い", "利己", "頭でっかち", "退屈", "混雑"]
-//            for title in remainingNegativeDefaults {
-//                if !defaultNegativeItems.contains(where: { $0.title == title }) {
-//                    modelContext.insert(ElementItem(title: title, isPositive: false))
-//                }
-//            }
         }
     }
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
 }
 
 
@@ -1126,7 +1105,7 @@ struct TutorialCardView: View {
     }
 }
 
-// MARK: - 項目一覧・管理画面（元に戻した安定版）
+// MARK: - 項目一覧・管理画面
 struct ElementManagementView: View {
     let isPositive: Bool
     @Environment(\.modelContext) private var modelContext
@@ -1162,15 +1141,6 @@ struct ElementManagementView: View {
                                         .cornerRadius(12)
                                 }
                                 .frame(height: 90)
-         
-                                
-//                                Image(uiImage: uiImage)
-//                                    .resizable()
-//                                    .scaledToFit()
-//                                    .frame(width: 50, height: 50)
-//                                    .clipped()
-//                                    .shadow(radius: 4)
-//                                    .transition(.scale.combined(with: .opacity))
                             } else {
                                 RoundedRectangle(cornerRadius: 12)
                                     .fill(Color(.systemGray5))
@@ -1188,13 +1158,10 @@ struct ElementManagementView: View {
                                 .multilineTextAlignment(.center)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
-                                // ▼ ここを変更：isPositive（Positive画面なら緑、Negativeなら赤）に応じて背景色を切り替える
                                 .background(
                                     (isPositive ? Color("PositiveColor") : Color("NegativeColor"))
-                                        .opacity(0.6) // お好みに応じて 0.6 〜 0.8 で調整してください
+                                        .opacity(0.6)
                                 )
-                            
-//                                .background(.black.opacity(0.6))
                                 .cornerRadius(6)
                                 .padding(4)
                         }
@@ -1377,5 +1344,69 @@ struct OriginalStyleHighlightableButtonStyle: ButtonStyle {
             )
             .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
             .animation(.easeInOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
+struct SparkleGlowModifier: ViewModifier {
+    let isGlowing: Bool
+    let cornerRadius: CGFloat
+    @State private var shimmerOffset: CGFloat = -1.4
+    
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isGlowing ? 1.04 : 1.0)
+            .overlay {
+                if isGlowing {
+                    GeometryReader { proxy in
+                        let width = proxy.size.width
+                        let height = proxy.size.height
+                        let diagonal = hypot(width, height)
+                        
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .clear, location: 0.36),
+                                .init(color: .white.opacity(0.45), location: 0.44),
+                                .init(color: .white, location: 0.50),
+                                .init(color: .white.opacity(0.45), location: 0.56),
+                                .init(color: .clear, location: 0.64),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: diagonal * 1.4, height: diagonal * 1.4)
+                        .rotationEffect(.degrees(-35))
+                        .offset(x: shimmerOffset * (width * 0.9), y: shimmerOffset * (height * 0.45))
+                        .position(x: width / 2, y: height / 2)
+                        .allowsHitTesting(false)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                }
+            }
+            .overlay {
+                if isGlowing {
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .stroke(Color.white.opacity(0.95), lineWidth: 2)
+                        .shadow(color: .yellow.opacity(0.75), radius: 8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onChange(of: isGlowing) { _, newValue in
+                if newValue {
+                    shimmerOffset = -1.3
+                    withAnimation(.easeInOut(duration: 0.5)) {
+                        shimmerOffset = 1.3
+                    }
+                } else {
+                    shimmerOffset = -1.3
+                }
+            }
+    }
+}
+
+extension View {
+    func sparkleGlow(isGlowing: Bool, cornerRadius: CGFloat = 8) -> some View {
+        modifier(SparkleGlowModifier(isGlowing: isGlowing, cornerRadius: cornerRadius))
     }
 }
